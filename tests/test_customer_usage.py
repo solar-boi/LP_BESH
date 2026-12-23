@@ -1,4 +1,6 @@
+import csv
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -252,6 +254,109 @@ def test_demand_file_listing_1am_twice_in_autumn_keeps_both() -> None:
     usage = read_customer_usage([("x.csv", demand_file(*rows))])
 
     assert hourly(usage)["2024-11-03 01:00"] == Decimal("10")
+
+
+def test_autumn_day_cut_short_keeps_readings_in_the_right_hour() -> None:
+    full = ai_row("111", "11/03/2024", list(range(1, 51)))
+    cut = ai_row("111", "11/03/2024", list(range(1, 41)))
+    whole, partial = (hourly(read_customer_usage([("x.csv", ai_file(row))])) for row in (full, cut))
+
+    assert partial == {hour: whole[hour] for hour in partial}
+    assert "2024-11-03 23:00" not in partial
+
+
+def test_autumn_day_without_the_extra_columns_keeps_the_same_order() -> None:
+    content = ai_file(ai_row("111", "11/03/2024", list(range(1, 49))))
+    trimmed = b"\n".join(
+        b",".join(line.split(b",")[:52]) if line.count(b",") > 50 else line
+        for line in content.split(b"\n")
+    )
+
+    assert hourly(read_customer_usage([("x.csv", trimmed)])) == hourly(
+        read_customer_usage([("x.csv", content)])
+    )
+
+
+def test_unexpected_reading_in_the_skipped_spring_hour_is_an_error() -> None:
+    row = ai_row("111", "03/10/2024", [1, 1, 1, " ", 100, *[1] * 43])
+    with pytest.raises(CsvDataError, match="skipped by the clock change"):
+        read_customer_usage([("x.csv", ai_file(row))])
+
+
+@pytest.mark.parametrize("layout", ["ai", "demand"])
+@pytest.mark.parametrize("blank_first", [True, False])
+def test_blanks_at_either_end_of_a_file_are_reported(layout: str, blank_first: bool) -> None:
+    readings = [2] * 20 + [" "] * 28
+    readings = readings[::-1] if blank_first else readings
+    if layout == "ai":
+        content = ai_file(ai_row("111", "01/02/2024", readings))
+    else:
+        content = demand_file(
+            *(
+                demand_row("G111-1", "2024-01-02", f"{slot // 2}:{slot % 2 * 30:02d}", kw)
+                for slot, kw in enumerate(readings)
+            )
+        )
+    usage = read_customer_usage([("x.csv", content)])
+
+    assert len(usage.combined) == 10
+    assert any("14 hours" in notice for notice in usage.notices)
+
+
+def test_blanks_filled_by_another_file_are_not_reported() -> None:
+    cut = ai_file(ai_row("111", "01/02/2024", [2] * 20))
+    full = ai_file(ai_row("111", "01/02/2024", FULL_DAY))
+
+    assert not any(
+        "missing" in notice for notice in read_customer_usage([("a.csv", cut), ("b.csv", full)]).notices
+    )
+
+
+def test_a_meter_without_any_readings_is_reported() -> None:
+    rows = ai_row("111", "01/02/2024", FULL_DAY), ai_row("222", "01/02/2024", [])
+    usage = read_customer_usage([("x.csv", ai_file(*rows))])
+
+    assert list(usage.meters) == ["111"]
+    assert any("222" in notice and "no readings" in notice for notice in usage.notices)
+
+
+def test_ai_file_padded_by_a_spreadsheet_still_reads() -> None:
+    content = ai_file(ai_row("111", "01/02/2024", FULL_DAY))
+    rows = list(csv.reader(StringIO(content.decode())))
+    padded = StringIO()
+    csv.writer(padded).writerows([*row, *[""] * (54 - len(row))] for row in rows)
+
+    assert hourly(read_customer_usage([("x.csv", padded.getvalue().encode())])) == hourly(
+        read_customer_usage([("x.csv", content)])
+    )
+
+
+def test_a_data_row_with_only_its_first_cell_is_an_error() -> None:
+    content = ai_file(ai_row("111", "01/02/2024", FULL_DAY), "1000000001" + "," * 53)
+    with pytest.raises(CsvDataError, match="METER_NBR"):
+        read_customer_usage([("x.csv", content)])
+
+
+@pytest.mark.parametrize("day", ["2024-01-02", "2024-11-03"], ids=["ordinary", "autumn"])
+def test_a_day_listed_twice_in_one_demand_file_counts_once(day: str) -> None:
+    rows = [demand_row("G111-1", day, f"{h}:{m}", 4) for h in range(4) for m in ("00", "30")]
+    usage = read_customer_usage([("x.csv", demand_file(*rows, *rows))])
+
+    assert set(hourly(usage).values()) == {Decimal("4")}
+    assert any("8 repeated" in notice for notice in usage.notices)
+
+
+def test_conflicting_readings_in_one_demand_file_are_an_error() -> None:
+    rows = [demand_row("G111-1", "2024-01-02", "0:00", kw) for kw in (2, 9)]
+    with pytest.raises(CsvDataError, match="two different readings"):
+        read_customer_usage([("x.csv", demand_file(*rows))])
+
+
+@pytest.mark.parametrize("day", ["9999-12-31", "2924-01-02", "1924-01-02"])
+def test_implausible_dates_are_rejected_naming_the_row(day: str) -> None:
+    rows = demand_row("G111-1", "2024-01-02", "0:00", 2), demand_row("G111-1", day, "23:30", 2)
+    with pytest.raises(CsvDataError, match=r"x\.csv: row 7"):
+        read_customer_usage([("x.csv", demand_file(*rows))])
 
 
 def test_example_files_agree_with_each_other() -> None:

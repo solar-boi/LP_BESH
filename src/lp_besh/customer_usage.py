@@ -27,6 +27,7 @@ LOCAL_ZONE = ZoneInfo("America/Chicago")
 HALF_HOUR = timedelta(minutes=30)
 HOUR = timedelta(hours=1)
 HEADER_SEARCH_ROWS = 50
+EARLIEST_YEAR = 2000
 
 AI_ID_COLUMNS = ("METER_NBR", "RECORDING_DT", "CHANNEL_NBR")
 AI_SLOTS = tuple(f"KW_INTERVAL_{number}" for number in range(1, 49))
@@ -87,7 +88,7 @@ class _Table:
 
 # Local wall-clock start of a half hour, plus fold=1 for the repeated autumn hour.
 _Slot = tuple[datetime, int]
-_Reading = tuple[str, _Slot, Decimal]
+_Reading = tuple[str, _Slot, Decimal | None]  # None for a listed half hour left blank
 
 
 def read_customer_usage(files: Iterable[tuple[str, bytes]]) -> CustomerUsage:
@@ -119,16 +120,18 @@ def read_customer_usage(files: Iterable[tuple[str, bytes]]) -> CustomerUsage:
     rejected = [table for table in tables if table.format is not usage_format]
 
     notices: list[str] = []
-    readings = _merge_readings(used, notices)
+    readings, blanks = _merge_readings(used, notices)
     meters = {meter: _hourly_loads(slots) for meter, slots in sorted(readings.items())}
     for meter, slots in sorted(readings.items()):
-        incomplete = _incomplete_hours(slots)
+        incomplete = _incomplete_hours(slots, blanks.get(meter, set()))
         if incomplete:
             hours = "1 hour" if incomplete == 1 else f"{incomplete:,} hours"
             notices.append(
                 f"Meter {meter}: {hours} had missing readings. Only measured usage is counted, "
-                "so the total may be slightly low."
+                "so the total may be low."
             )
+    for meter in sorted(blanks.keys() - readings.keys()):
+        notices.append(f"Meter {meter} is listed but has no readings, so it's not in the cost.")
 
     return CustomerUsage(
         format=usage_format,
@@ -170,14 +173,22 @@ def _read_table(name: str, content: bytes) -> _Table | None:
     return None if layout is None else _Table(name, *layout, rows)
 
 
-def _merge_readings(tables: list[_Table], notices: list[str]) -> dict[str, dict[_Slot, Decimal]]:
+def _merge_readings(
+    tables: list[_Table], notices: list[str]
+) -> tuple[dict[str, dict[_Slot, Decimal]], dict[str, set[_Slot]]]:
+    """Return each meter's readings, and the half hours files list but leave blank."""
+
     merged: dict[str, dict[_Slot, tuple[Decimal, str]]] = {}
+    blanks: dict[str, set[_Slot]] = {}
     repeated = 0
     for table in tables:
         parse = _ai_readings if table.format is UsageFormat.AI else _demand_readings
         found = False
         try:
             for meter, slot, kw in parse(table, notices):
+                if kw is None:
+                    blanks.setdefault(meter, set()).add(slot)
+                    continue
                 found = True
                 slots = merged.setdefault(meter, {})
                 if slot not in slots:
@@ -196,15 +207,17 @@ def _merge_readings(tables: list[_Table], notices: list[str]) -> dict[str, dict[
             raise CsvDataError(f"{table.name}: no usage readings found")
     if repeated:
         notices.append(f"{repeated:,} repeated readings were counted once.")
-    return {
+    readings = {
         meter: {slot: kw for slot, (kw, _) in slots.items()} for meter, slots in merged.items()
     }
+    return readings, blanks
 
 
 def _ai_readings(table: _Table, notices: list[str]) -> Iterator[_Reading]:
     for line, row in table.rows:
-        # ComEd's footnotes are single quoted sentences, so they have one cell.
-        if len(row) <= 1 or not any(cell.strip() for cell in row):
+        # ComEd's footnotes are sentences in the first cell. Spreadsheets pad them with blanks.
+        filled = [cell for cell in row if cell.strip()]
+        if not filled or (filled == row[:1] and not filled[0].strip().isdigit()):
             continue
         meter = _cell(table, row, line, "METER_NBR")
         channel = _cell(table, row, line, "CHANNEL_NBR")
@@ -212,18 +225,16 @@ def _ai_readings(table: _Table, notices: list[str]) -> Iterator[_Reading]:
             raise CsvDataError(f"row {line}: METER_NBR is blank")
         if channel != USAGE_CHANNEL:
             raise CsvDataError(f"row {line}: unsupported channel {channel!r} for meter {meter}")
-        day = parse_date(
-            _cell(table, row, line, "RECORDING_DT"), row_number=line, column="RECORDING_DT"
-        )
+        day = _usage_date(_cell(table, row, line, "RECORDING_DT"), line, "RECORDING_DT")
         values = [_cell(table, row, line, column) for column in AI_SLOTS]
         extra = [
             row[table.columns[column]].strip()
-            for column in AI_EXTRA_SLOTS
             if column in table.columns and table.columns[column] < len(row)
+            else ""
+            for column in AI_EXTRA_SLOTS
         ]
         for slot, raw, column in _ai_day(day, values, extra, line):
-            if raw:
-                yield meter, slot, _kw(raw, line, column)
+            yield meter, slot, _kw(raw, line, column) if raw else None
 
 
 def _ai_day(
@@ -233,8 +244,8 @@ def _ai_day(
 
     midnight = datetime(day.year, day.month, day.day)
     slots: list[_Slot] = [(midnight + HALF_HOUR * index, 0) for index in range(48)]
-    if any(extra):
-        # The 25-hour day lists its half hours in the order they happened.
+    if _occurrences(midnight + HOUR) == 2:
+        # The 25-hour day lists its half hours in the order they happened, even if cut short.
         slots = [
             slot
             for hour in range(24)
@@ -245,22 +256,28 @@ def _ai_day(
             )
         ]
         values = values + extra
-        if len(slots) != len(values):
-            raise CsvDataError(f"row {line}: {day} has readings for more than 24 hours")
-    elif _occurrences(midnight + 2 * HOUR) == 0 and not values[3] and values[5]:
+    elif any(extra):
+        raise CsvDataError(f"row {line}: {day} has readings for more than 24 hours")
+    elif _occurrences(midnight + 2 * HOUR) == 0 and not any(values[3:5]) and values[5]:
         # ComEd blanks 1:30 and 2:00 on the 23-hour day, leaving the 1:30 reading under 2:30.
         values = [*values[:3], values[5], "", "", *values[6:]]
 
     columns = (*AI_SLOTS, *AI_EXTRA_SLOTS)
     for index, (slot, raw) in enumerate(zip(slots, values, strict=True)):
-        if raw and _occurrences(slot[0]) == 0:
-            raise CsvDataError(f"row {line}: {slot[0]:%Y-%m-%d %H:%M} was skipped by the clock change")
+        if _occurrences(slot[0]) == 0:
+            if raw:
+                raise CsvDataError(
+                    f"row {line}: {slot[0]:%Y-%m-%d %H:%M} was skipped by the clock change"
+                )
+            continue
         yield slot, raw, columns[index]
 
 
 def _demand_readings(table: _Table, notices: list[str]) -> Iterator[_Reading]:
     ignored: dict[str, int] = {}
-    seen: set[tuple[str, datetime]] = set()
+    autumn_seen: set[tuple[str, datetime]] = set()
+    autumn_repeats: list[tuple[str, datetime, Decimal]] = []
+    days_listed_twice: set[tuple[str, date]] = set()
     for line, row in table.rows:
         if not any(cell.strip() for cell in row):
             continue
@@ -276,24 +293,27 @@ def _demand_readings(table: _Table, notices: list[str]) -> Iterator[_Reading]:
             raise CsvDataError(f"row {line}: Meter is blank")
         if channel not in (USAGE_CHANNEL, IGNORED_DEMAND_CHANNEL):
             raise CsvDataError(f"row {line}: unsupported meter channel {name!r}")
-        if not raw:
-            continue
-        kw = _kw(raw, line, "Demand") if channel == USAGE_CHANNEL else parse_decimal(
-            raw, row_number=line, column="Demand"
-        )
         if channel == IGNORED_DEMAND_CHANNEL:
-            if kw:
+            if raw and parse_decimal(raw, row_number=line, column="Demand"):
                 ignored[name] = ignored.get(name, 0) + 1
             continue
+        kw = _kw(raw, line, "Demand") if raw else None
 
         moment = _demand_start(day, start, line)
-        occurrences = _occurrences(moment)
-        if occurrences == 0:
+        if _occurrences(moment) == 0:
             raise CsvDataError(f"row {line}: {day} {start} was skipped by the clock change")
-        fold = int(occurrences == 2 and (meter, moment) in seen)
-        if occurrences == 2:
-            seen.add((meter, moment))
-        yield meter, (moment, fold), kw
+        if kw is not None and _occurrences(moment.replace(hour=1, minute=0)) == 2:
+            if (meter, moment) in autumn_seen:
+                if _occurrences(moment) == 2:
+                    autumn_repeats.append((meter, moment, kw))
+                    continue
+                days_listed_twice.add((meter, moment.date()))
+            autumn_seen.add((meter, moment))
+        yield meter, (moment, 0), kw
+
+    # A second 1 AM row is the repeated clock hour, unless the file simply lists the day twice.
+    for meter, moment, kw in autumn_repeats:
+        yield meter, (moment, int((meter, moment.date()) not in days_listed_twice)), kw
 
     for name, count in sorted(ignored.items()):
         notices.append(
@@ -303,7 +323,7 @@ def _demand_readings(table: _Table, notices: list[str]) -> Iterator[_Reading]:
 
 
 def _demand_start(day: str, start: str, line: int) -> datetime:
-    parsed = parse_date(day, row_number=line, column="Date")
+    parsed = _usage_date(day, line, "Date")
     try:
         hour, minute = (int(part) for part in start.split(":"))
         moment = datetime(parsed.year, parsed.month, parsed.day, hour, minute)
@@ -312,6 +332,15 @@ def _demand_start(day: str, start: str, line: int) -> datetime:
     if minute not in (0, 30):
         raise CsvDataError(f"row {line}: Start Time must be on the hour or half hour, got {start!r}")
     return moment
+
+
+def _usage_date(raw: str, line: int, column: str) -> date:
+    """Parse a date, refusing typos and placeholders that usage could never have."""
+
+    day = parse_date(raw, row_number=line, column=column)
+    if day.year < EARLIEST_YEAR or day > date.today() + timedelta(days=1):
+        raise CsvDataError(f"row {line}: {column} {raw!r} is not a plausible usage date")
+    return day
 
 
 def _split_meter(name: str) -> tuple[str, str]:
@@ -357,14 +386,15 @@ def _hourly_loads(slots: dict[_Slot, Decimal]) -> list[HourlyLoad]:
     return [HourlyLoad(hour.replace(tzinfo=LOCAL_ZONE), kwh[hour]) for hour in sorted(kwh)]
 
 
-def _incomplete_hours(slots: dict[_Slot, Decimal]) -> int:
-    """Hours between a meter's first and last reading that lack any half-hour reading."""
+def _incomplete_hours(slots: dict[_Slot, Decimal], blanks: set[_Slot]) -> int:
+    """Hours lacking any half-hour reading, across every half hour a meter's files list."""
 
     counts: dict[datetime, int] = {}
     for moment, _ in slots:
         hour = moment.replace(minute=0)
         counts[hour] = counts.get(hour, 0) + 1
-    hour, last, incomplete = min(counts), max(counts), 0
+    listed = [moment.replace(minute=0) for moment, _ in (*slots, *blanks)]
+    hour, last, incomplete = min(listed), max(listed), 0
     while hour <= last:
         incomplete += counts.get(hour, 0) < 2 * _occurrences(hour)
         hour += HOUR

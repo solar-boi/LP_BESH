@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import altair as alt
@@ -59,7 +60,7 @@ def main() -> None:
     try:
         usage = read_customer_usage((file.name, file.getvalue()) for file in uploaded_files)
     except CsvDataError as exc:
-        st.error(str(exc))
+        st.error(plain_text(str(exc)))
         return
 
     load_df = load_rows_to_dataframe(usage.combined)
@@ -75,7 +76,7 @@ def main() -> None:
         meter_costs = meter_cost_frame(usage.meters, price_frames)
     except Exception as exc:
         LOGGER.exception("Could not calculate dashboard scenarios")
-        st.error(f"Could not calculate scenarios: {exc}")
+        st.error(plain_text(f"Could not calculate scenarios: {exc}"))
         return
 
     _render_upload_notices(usage)
@@ -122,9 +123,9 @@ def _render_empty_state() -> None:
 
 def _render_upload_notices(usage: CustomerUsage) -> None:
     for file in usage.rejected_files:
-        st.warning(f"Not used: {file.name}. {file.reason}")
+        st.warning(plain_text(f"Not used: {file.name}. {file.reason}"))
     for notice in usage.notices:
-        st.info(notice)
+        st.info(plain_text(notice))
 
 
 def _render_load_context(load_df: pd.DataFrame, usage: CustomerUsage) -> None:
@@ -133,7 +134,7 @@ def _render_load_context(load_df: pd.DataFrame, usage: CustomerUsage) -> None:
     total_kwh = load_df["kwh"].sum()
 
     st.subheader("Uploaded usage")
-    st.caption(f"{usage.format.value.upper()} format: {', '.join(usage.used_files)}")
+    st.caption(plain_text(f"{usage.format.value.upper()} format: {', '.join(usage.used_files)}"))
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Meters", f"{len(usage.meters):,}")
     col2.metric("Hours of usage", f"{len(load_df):,}")
@@ -251,6 +252,7 @@ def _render_meters(meter_costs: pd.DataFrame) -> None:
             "kWh": meter_costs["kwh"].map(lambda value: f"{value:,.0f}"),
             "Cost": meter_costs["cost"].map(_money),
             "Effective price": meter_costs["effective_price_per_kwh"].map(_rate),
+            "Hours without a price": meter_costs["missing_price_hours"],
         }
     )
     st.dataframe(display, use_container_width=True, hide_index=True)
@@ -378,6 +380,12 @@ def _render_detail(results) -> None:
         file_name="hourly_pricing_comparison.csv",
         mime="text/csv",
     )
+
+
+def plain_text(text: str) -> str:
+    """Escape Markdown, so file names and contents can't format the page or load images."""
+
+    return re.sub(r"([\\`*_{}\[\]()<>#+\-.!|~$:&])", r"\\\1", text)
 
 
 def _money(value: float) -> str:

@@ -42,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--load",
         required=True,
         nargs="+",
+        action="extend",
         type=Path,
         help="One or more ComEd AI or DEMAND usage CSVs. DEMAND files are left out if an AI file is given.",
     )
