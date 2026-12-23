@@ -3,12 +3,14 @@ from decimal import Decimal
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lp_besh.comed_price_builder import (
     FiveMinuteRealTimePrice,
     HourlyRealTimePrice,
     aggregate_realtime_5min_to_hourly,
     fetch_realtime_5min_prices,
+    fetch_realtime_5min_prices_for_interval_range,
     fill_internal_missing_realtime_hours,
     merge_realtime_rows,
     parse_realtime_5min_payload,
@@ -28,7 +30,8 @@ class ComedPriceBuilderTests(unittest.TestCase):
         rows = aggregate_realtime_5min_to_hourly(points)
 
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0].interval_start.isoformat(), "2024-01-01T01:00:00")
+        self.assertEqual(rows[0].interval_start.isoformat(), "2024-01-01T00:00:00")
+        self.assertEqual(rows[0].hour_ending, 1)
         self.assertEqual(rows[0].raw_point_count, 3)
         self.assertEqual(rows[0].price_cents_per_kwh, Decimal("4.0"))
         self.assertEqual(rows[0].price_dollars_per_kwh, Decimal("0.04"))
@@ -44,10 +47,61 @@ class ComedPriceBuilderTests(unittest.TestCase):
 
         filled = fill_internal_missing_realtime_hours(rows)
 
-        self.assertEqual([row.interval_start.hour for row in filled], [1, 2, 3])
+        self.assertEqual([row.interval_start.hour for row in filled], [0, 1, 2])
         self.assertEqual(filled[1].raw_point_count, 0)
         self.assertEqual(filled[1].price_quality, "imputed_missing_hour")
         self.assertEqual(filled[1].price_cents_per_kwh, Decimal("4.0"))
+
+    def test_hour_ending_labels_become_interval_starts(self) -> None:
+        import lp_besh.comed_price_builder as builder
+
+        cases = {
+            "ordinary hour": (datetime(2024, 1, 1, 9), datetime(2024, 1, 1, 8)),
+            "midnight ends the previous day": (datetime(2024, 1, 1, 0), datetime(2023, 12, 31, 23)),
+            "spring forward skips 02:00": (datetime(2024, 3, 10, 3), datetime(2024, 3, 10, 1)),
+            "after spring forward": (datetime(2024, 3, 10, 4), datetime(2024, 3, 10, 3)),
+            "before fall back": (datetime(2024, 11, 3, 1), datetime(2024, 11, 3, 0)),
+            "after fall back": (datetime(2024, 11, 3, 2), datetime(2024, 11, 3, 1)),
+        }
+        for name, (label, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(builder.interval_start_from_hour_ending_label(label), expected)
+
+    def test_fill_does_not_invent_the_skipped_spring_hour(self) -> None:
+        rows = aggregate_realtime_5min_to_hourly(
+            [
+                FiveMinuteRealTimePrice(datetime(2024, 3, 10, 7, 0, tzinfo=timezone.utc), Decimal("2")),
+                FiveMinuteRealTimePrice(datetime(2024, 3, 10, 8, 0, tzinfo=timezone.utc), Decimal("6")),
+            ]
+        )
+
+        filled = fill_internal_missing_realtime_hours(rows)
+
+        self.assertEqual([row.interval_start.hour for row in filled], [1, 3])
+
+    def test_repeated_fall_hour_keeps_the_first_occurrence_unblended(self) -> None:
+        rows = aggregate_realtime_5min_to_hourly(
+            [
+                FiveMinuteRealTimePrice(datetime(2024, 11, 3, 6, 0, tzinfo=timezone.utc), Decimal("2")),
+                FiveMinuteRealTimePrice(datetime(2024, 11, 3, 7, 0, tzinfo=timezone.utc), Decimal("6")),
+            ]
+        )
+
+        self.assertEqual([(row.interval_start.hour, row.price_cents_per_kwh) for row in rows], [(1, Decimal("2"))])
+
+    def test_interval_range_requests_exactly_its_own_source_points(self) -> None:
+        import lp_besh.comed_price_builder as builder
+
+        with mock.patch.object(builder, "fetch_realtime_5min_prices", return_value=[]) as fetch:
+            fetch_realtime_5min_prices_for_interval_range(
+                interval_start=datetime(2024, 1, 1, 5), interval_end=datetime(2024, 1, 1, 7)
+            )
+
+        fetch.assert_called_once_with(
+            source_start_local=datetime(2024, 1, 1, 5),
+            source_end_local=datetime(2024, 1, 1, 6, 55),
+            verify_ssl=True,
+        )
 
     def test_parses_comed_json_payload(self) -> None:
         payload = [{"millisUTC": "1704096000000", "price": "2.5"}]

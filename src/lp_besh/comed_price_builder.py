@@ -57,6 +57,19 @@ class HourlyRealTimePrice:
         return self.interval_start.hour + 1
 
 
+def interval_start_from_hour_ending_label(label: datetime) -> datetime:
+    """Convert ComEd's hour-ending label to a local wall-clock interval start.
+
+    ComEd publishes both hourly feeds by "Time (Hour Ending)", so 09:00 is the price for
+    08:00-09:00. The hour is subtracted in UTC so clock-change days convert correctly.
+    """
+
+    zone = ZoneInfo(COMED_TIMEZONE)
+    ending_utc = label.replace(tzinfo=zone).astimezone(timezone.utc)
+    start = (ending_utc - timedelta(hours=1)).astimezone(zone)
+    return start.replace(tzinfo=None, fold=0)
+
+
 def fetch_realtime_5min_prices(
     *,
     source_start_local: datetime,
@@ -100,7 +113,7 @@ def fetch_realtime_5min_prices_for_interval_range(
     if batch_days < 1:
         raise ValueError("batch_days must be at least 1")
 
-    source_start = interval_start - timedelta(hours=1)
+    source_start = interval_start
     source_end = interval_end - timedelta(minutes=5)
     points_by_timestamp: dict[datetime, FiveMinuteRealTimePrice] = {}
 
@@ -156,15 +169,18 @@ def aggregate_realtime_5min_to_hourly(
     zone = ZoneInfo(local_timezone)
     buckets: dict[datetime, list[tuple[FiveMinuteRealTimePrice, datetime]]] = {}
     for point in points:
-        local_timestamp = point.timestamp_utc.astimezone(zone)
-        source_hour_start = local_timestamp.replace(minute=0, second=0, microsecond=0)
-        # ComEd's 5-minute timestamps represent the source bucket for the next
-        # hour-ending label. Preserve that convention used by the CSV files.
-        interval_start = (source_hour_start + timedelta(hours=1)).replace(tzinfo=None)
-        buckets.setdefault(interval_start, []).append((point, local_timestamp))
+        # Bucket in UTC so the two 01:00 hours on fall-back days are never averaged together.
+        hour_utc = point.timestamp_utc.replace(minute=0, second=0, microsecond=0)
+        buckets.setdefault(hour_utc, []).append((point, point.timestamp_utc.astimezone(zone)))
 
     hourly_rows: list[HourlyRealTimePrice] = []
-    for interval_start, bucket_points in sorted(buckets.items()):
+    seen: set[datetime] = set()
+    for hour_utc, bucket_points in sorted(buckets.items()):
+        # ComEd's hourly price for 08:00-09:00 averages the points stamped 08:00-08:55.
+        interval_start = hour_utc.astimezone(zone).replace(tzinfo=None, fold=0)
+        if interval_start in seen:
+            continue  # the CSVs hold one row per local hour; keep the first 01:00
+        seen.add(interval_start)
         prices = [point.price_cents_per_kwh for point, _ in bucket_points]
         count = len(prices)
         if count == 0:
@@ -215,7 +231,7 @@ def fill_internal_missing_realtime_hours(
         if existing is not None:
             filled.append(existing)
             next_index += 1
-        else:
+        elif _exists_locally(cursor):
             while next_index < len(observed) and observed[next_index].interval_start < cursor:
                 next_index += 1
             previous = filled[-1] if filled else None
@@ -225,6 +241,14 @@ def fill_internal_missing_realtime_hours(
         cursor += timedelta(hours=1)
 
     return filled
+
+
+def _exists_locally(value: datetime) -> bool:
+    """Return False for the wall-clock hour skipped when clocks spring forward."""
+
+    zone = ZoneInfo(COMED_TIMEZONE)
+    round_trip = value.replace(tzinfo=zone).astimezone(timezone.utc).astimezone(zone)
+    return round_trip.replace(tzinfo=None) == value
 
 
 def _interpolate_realtime_hour(

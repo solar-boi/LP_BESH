@@ -5,6 +5,7 @@ import unittest
 from lp_besh.models import PriceUnit
 from lp_besh.parsers import (
     BlankKwhPolicy,
+    CsvDataError,
     DailyWideLoadCsvSchema,
     LoadCsvFormat,
     LoadCsvSchema,
@@ -109,6 +110,24 @@ class CsvParserTests(unittest.TestCase):
         )
 
         self.assertEqual(rows[0].interval_start.isoformat(), "2024-01-01T00:00:00-06:00")
+
+    def test_row_with_missing_cells_is_a_csv_data_error(self) -> None:
+        with self.assertRaises(CsvDataError):
+            read_load_csv(StringIO("interval_start,kwh\n2024-01-01 00:00\n"))
+
+    def test_truncated_daily_wide_row_is_an_error_under_every_blank_policy(self) -> None:
+        header = ",".join(["date", *(f"{hour}:00" for hour in range(24))])
+        for policy in BlankKwhPolicy:
+            with self.subTest(policy=policy), self.assertRaisesRegex(CsvDataError, "2:00"):
+                read_load_csv_auto(
+                    StringIO(f"{header}\n2024-01-01,10,20\n"),
+                    daily_wide_schema=DailyWideLoadCsvSchema(blank_kwh_policy=policy),
+                )
+
+    def test_non_finite_numbers_are_csv_data_errors(self) -> None:
+        for value in ("NaN", "Infinity"):
+            with self.subTest(value=value), self.assertRaises(CsvDataError):
+                read_load_csv(StringIO(f"interval_start,kwh\n2024-01-01 00:00,{value}\n"))
 
 
 if __name__ == "__main__":

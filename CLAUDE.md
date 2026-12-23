@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 LP BESH calculates what a customer's hourly interval usage would have cost under ComEd hourly
 pricing. It joins customer load CSVs to ComEd hourly price CSVs by local hour and produces hourly
 cost rows plus summary metrics (total kWh, total cost, effective $/kWh). Interfaces: a CLI
-(console script `lp-besh`, `lp_besh.cli:main`), an optional FastAPI upload endpoint
+(console script `lp-besh`, `lp_besh.cli:main`), an optional FastAPI pricing service
 (`lp_besh.api`), and a Streamlit comparison dashboard.
 
 ## Commands
@@ -47,7 +47,8 @@ src/lp_besh/
   parsers.py              CSV reading/format detection/normalization — the only layer that parses files
   calculator.py           strict hourly join + cost math (calculate_hourly_costs)
   cli.py                  argparse entrypoint ("calculate" subcommand)
-  api.py                  optional FastAPI upload skeleton (import-guarded)
+  price_store.py          loads/validates the stored day-ahead + real-time price CSVs for the API
+  api.py                  optional FastAPI pricing service (import-guarded)
   comed_price_builder.py  ComEd real-time 5-min fetch -> hourly aggregation/interpolation
   dashboard_analysis.py   pandas scenario analysis for the dashboard (ScenarioResult)
   streamlit_app.py        dashboard UI
@@ -56,7 +57,7 @@ scripts/                  build/catch-up the two root price CSVs (real-time + da
 streamlit_app.py          root shim: inserts src/ into sys.path and calls lp_besh.streamlit_app.main
 ```
 
-**Core stays stdlib-only.** `models`, `parsers`, `calculator`, `cli` have zero third-party
+**Core stays stdlib-only.** `models`, `parsers`, `calculator`, `price_store`, `cli` have zero third-party
 dependencies and all money math uses `Decimal` (never float). pandas/streamlit/altair belong only
 in `dashboard_analysis`/`streamlit_app` (via the `app`/`dev` extras); FastAPI only in `api.py`
 behind its import guard. Don't add pandas to the core calculation path.
@@ -66,6 +67,10 @@ behind its import guard. Don't add pandas to the core calculation path.
 - **Join key is local hour-beginning.** Hour-ending sources (ComEd `date` + `hour_ending`,
   ComEdLP daily-wide exports) are normalized so HE 1 -> `00:00` and HE 24 -> `23:00` — the same
   convention used for PJM 5CP lookups. Don't invent a second timestamp convention.
+- **ComEd's hourly feeds are labelled by hour ending** (label 09:00 = 08:00-09:00), so convert with
+  `interval_start_from_hour_ending_label`, never by using the label as `interval_start`. It subtracts
+  in UTC to handle clock changes. A feed day runs 23:00-22:00, so a date's 23:00 row comes from the
+  next feed day. Real-time 5-minute points stamped 08:00-08:55 make up the 08:00 row.
 - **The join is intentionally strict.** Duplicate hourly timestamps raise
   `DuplicateTimestampError`; usage hours without prices raise `MissingPriceDataError`.
   `allow_missing_prices` is explicit opt-in. Preserve this — silent gaps bias effective $/kWh.
@@ -83,6 +88,10 @@ behind its import guard. Don't add pandas to the core calculation path.
   `comed_realtime_hourly_pricing.csv`) and compares scenarios; multiple uploaded customer files
   are summed by hourly timestamp before pricing. Dashboard math lives in `dashboard_analysis.py`,
   not in the Streamlit UI file.
+
+- **The API owns its price data.** Callers upload usage only and name a `price_source`. Prices load
+  once at startup from `LP_BESH_PRICE_DIR` (default: current directory), so restart after a
+  refresh. It uses the strict `Decimal` core, not `dashboard_analysis`. It has no auth: localhost only.
 
 ## Data notes
 

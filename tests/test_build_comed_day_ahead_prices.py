@@ -1,9 +1,10 @@
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -49,12 +50,13 @@ class DayAheadMergeTests(unittest.TestCase):
         prices = day_ahead.parse_day_ahead_payload(payload)
 
         self.assertEqual(len(prices), 2)
-        self.assertEqual(prices[0].interval_start, datetime(2024, 1, 1, 0))
+        self.assertEqual(prices[0].interval_start, datetime(2023, 12, 31, 23))
+        self.assertEqual(prices[1].interval_start, datetime(2024, 1, 1, 0))
         self.assertEqual(prices[0].price_cents_per_kwh, Decimal("5.1"))
-        self.assertEqual(prices[0].hour_ending, 1)
+        self.assertEqual(prices[1].hour_ending, 1)
 
     def test_row_for_price_and_read_existing_rows_round_trip(self) -> None:
-        price = day_ahead.DayAheadPrice(interval_start=datetime(2024, 1, 1, 0), price_cents_per_kwh=Decimal("5.1"))
+        price = day_ahead.DayAheadPrice(source_label=datetime(2024, 1, 1, 1), price_cents_per_kwh=Decimal("5.1"))
         row = day_ahead.row_for_price(price)
         rows = {price.interval_start: row}
 
@@ -64,6 +66,23 @@ class DayAheadMergeTests(unittest.TestCase):
             read_back = day_ahead.read_existing_rows(output)
 
         self.assertEqual(read_back[price.interval_start]["price_cents_per_kwh"], "5.100")
+        self.assertEqual(row["interval_start"], "2024-01-01 00:00")
+        self.assertEqual(row["hour_ending"], "1")
+        self.assertEqual(row["source_timestamp_text"], "1/1/2024 1:00:00 AM")
+
+    def test_fetching_a_date_covers_all_24_hours_of_that_date(self) -> None:
+        def fake_feed(day, *, ssl_context=None):
+            return [
+                day_ahead.DayAheadPrice(datetime(day.year, day.month, day.day, hour), Decimal(day.day))
+                for hour in range(24)
+            ]
+
+        with mock.patch.object(day_ahead, "fetch_day_ahead_prices", fake_feed):
+            rows, empty = day_ahead.fetch_day_ahead_rows([date(2024, 1, 1)])
+
+        self.assertEqual(sorted(rows), [datetime(2024, 1, 1, hour) for hour in range(24)])
+        self.assertEqual(rows[datetime(2024, 1, 1, 23)]["price_cents_per_kwh"], "2.000")
+        self.assertEqual(empty, [])
 
 
 if __name__ == "__main__":

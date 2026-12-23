@@ -21,6 +21,10 @@ class DuplicateTimestampError(CalculationError):
 class MissingPriceDataError(CalculationError):
     """Raised when one or more usage hours do not have matching price data."""
 
+    def __init__(self, message: str, *, missing_hours: list[datetime]) -> None:
+        super().__init__(message)
+        self.missing_hours = missing_hours
+
 
 @dataclass(frozen=True)
 class CalculationResult:
@@ -28,6 +32,7 @@ class CalculationResult:
 
     hourly_rows: list[JoinedUsageCost]
     summary: CalculationSummary
+    missing_hours: list[datetime]
 
 
 def calculate_hourly_costs(
@@ -73,11 +78,12 @@ def calculate_hourly_costs(
         formatted = ", ".join(hour.isoformat() for hour in missing_hours[:10])
         suffix = "" if len(missing_hours) <= 10 else f", and {len(missing_hours) - 10} more"
         raise MissingPriceDataError(
-            f"{len(missing_hours)} usage hour(s) did not have matching price data: {formatted}{suffix}"
+            f"{len(missing_hours)} usage hour(s) did not have matching price data: {formatted}{suffix}",
+            missing_hours=missing_hours,
         )
 
     summary = _build_summary(loads=loads, joined=joined, missing_hours=missing_hours)
-    return CalculationResult(hourly_rows=joined, summary=summary)
+    return CalculationResult(hourly_rows=joined, summary=summary, missing_hours=missing_hours)
 
 
 def _index_prices(price_rows: list[HourlyPrice]) -> dict[datetime, HourlyPrice]:

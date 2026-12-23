@@ -16,6 +16,7 @@ dependencies = []
 [project.optional-dependencies]
 api = [
   "fastapi>=0.115",
+  "python-multipart>=0.0.9",
   "uvicorn>=0.30",
 ]
 app = [
@@ -25,8 +26,11 @@ app = [
 ]
 dev = [
   "altair>=5",
+  "fastapi>=0.115",
+  "httpx2>=2",
   "pandas>=2.2",
   "pytest>=8",
+  "python-multipart>=0.0.9",
   "streamlit>=1.44",
 ]
 

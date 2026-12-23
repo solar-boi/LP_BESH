@@ -199,20 +199,20 @@ def read_load_csv(file: TextIO, schema: LoadCsvSchema | None = None) -> list[Hou
     parsed: list[HourlyLoad] = []
     for row_number, row in enumerate(rows, start=2):
         interval_start = _parse_timestamp(
-            row.get(schema.timestamp_column, ""),
+            _cell(row, schema.timestamp_column, row_number=row_number),
             timezone=schema.timezone,
             row_number=row_number,
             column=schema.timestamp_column,
         )
         kwh = _parse_decimal(
-            row.get(schema.kwh_column, ""),
+            _cell(row, schema.kwh_column, row_number=row_number),
             row_number=row_number,
             column=schema.kwh_column,
         )
         if kwh < 0:
             raise CsvDataError(f"row {row_number}: kWh cannot be negative")
 
-        account_id = row.get(schema.account_id_column, "").strip() if schema.account_id_column else None
+        account_id = _cell(row, schema.account_id_column, row_number=row_number).strip() if schema.account_id_column else None
         parsed.append(
             HourlyLoad(
                 interval_start=interval_start,
@@ -238,14 +238,14 @@ def read_daily_wide_load_csv(
     local_zone = ZoneInfo(schema.timezone)
     for row_number, row in enumerate(rows, start=2):
         row_date = _parse_date(
-            row.get(schema.date_column, ""),
+            _cell(row, schema.date_column, row_number=row_number),
             row_number=row_number,
             column=schema.date_column,
         )
-        account_id = row.get(schema.account_id_column, "").strip() if schema.account_id_column else None
+        account_id = _cell(row, schema.account_id_column, row_number=row_number).strip() if schema.account_id_column else None
 
         for hour, column in enumerate(schema.hour_columns):
-            raw_kwh = row.get(column, "")
+            raw_kwh = _cell(row, column, row_number=row_number)
             if not raw_kwh.strip():
                 if schema.blank_kwh_policy == BlankKwhPolicy.SKIP:
                     continue
@@ -284,7 +284,7 @@ def read_price_csv(file: TextIO, schema: PriceCsvSchema | None = None) -> list[H
     parsed: list[HourlyPrice] = []
     for row_number, row in enumerate(rows, start=2):
         interval_start = _parse_timestamp(
-            row.get(schema.timestamp_column, ""),
+            _cell(row, schema.timestamp_column, row_number=row_number),
             timezone=schema.timezone,
             row_number=row_number,
             column=schema.timestamp_column,
@@ -296,7 +296,7 @@ def read_price_csv(file: TextIO, schema: PriceCsvSchema | None = None) -> list[H
             column=schema.timestamp_column,
         )
         raw_price = _parse_decimal(
-            row.get(schema.price_column, ""),
+            _cell(row, schema.price_column, row_number=row_number),
             row_number=row_number,
             column=schema.price_column,
         )
@@ -386,17 +386,17 @@ def read_date_hour_ending_price_csv(
     local_zone = ZoneInfo(schema.timezone)
     for row_number, row in enumerate(rows, start=2):
         row_date = _parse_date(
-            row.get(schema.date_column, ""),
+            _cell(row, schema.date_column, row_number=row_number),
             row_number=row_number,
             column=schema.date_column,
         )
         hour_ending = _parse_hour_ending(
-            row.get(schema.hour_ending_column, ""),
+            _cell(row, schema.hour_ending_column, row_number=row_number),
             row_number=row_number,
             column=schema.hour_ending_column,
         )
         raw_price = _parse_decimal(
-            row.get(schema.price_column, ""),
+            _cell(row, schema.price_column, row_number=row_number),
             row_number=row_number,
             column=schema.price_column,
         )
@@ -443,6 +443,15 @@ def _require_columns(reader: csv.DictReader, columns: list[str]) -> None:
     missing = [column for column in columns if column not in fieldnames]
     if missing:
         raise CsvDataError(f"CSV is missing required column(s): {', '.join(missing)}")
+
+
+def _cell(row: dict[str, str | None], column: str, *, row_number: int) -> str:
+    """Return a cell's text; a row cut off before `column` is an error, not a blank."""
+
+    value = row.get(column)
+    if value is None:
+        raise CsvDataError(f"row {row_number}: row ends before the {column} column")
+    return value
 
 
 def _parse_timestamp(value: str, *, timezone: str, row_number: int, column: str) -> datetime:
@@ -549,9 +558,12 @@ def _parse_decimal(value: str, *, row_number: int, column: str) -> Decimal:
         text = "-" + text[1:-1]
 
     try:
-        return Decimal(text)
+        parsed = Decimal(text)
     except InvalidOperation as exc:
         raise CsvDataError(f"row {row_number}: cannot parse {column} decimal {value!r}") from exc
+    if not parsed.is_finite():
+        raise CsvDataError(f"row {row_number}: {column} must be a finite number, got {value!r}")
+    return parsed
 
 
 def _normalize_price(value: Decimal, unit: PriceUnit) -> Decimal:
