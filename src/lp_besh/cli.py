@@ -7,17 +7,13 @@ import json
 import sys
 from pathlib import Path
 
-from lp_besh.calculator import CalculationError, calculate_hourly_costs
+from lp_besh.calculator import CalculationError, calculate_hourly_costs, summarize_meters
+from lp_besh.customer_usage import read_customer_usage
 from lp_besh.models import PriceUnit
 from lp_besh.parsers import (
-    BlankKwhPolicy,
-    DailyWideLoadCsvSchema,
     DateHourEndingPriceCsvSchema,
-    LoadCsvFormat,
-    LoadCsvSchema,
     PriceCsvFormat,
     PriceCsvSchema,
-    read_load_csv_auto_path,
     read_price_csv_auto_path,
     write_joined_costs_csv_path,
 )
@@ -42,26 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     calculate = subparsers.add_parser("calculate", help="Join hourly load to hourly prices.")
-    calculate.add_argument("--load", required=True, type=Path, help="Customer interval CSV path.")
+    calculate.add_argument(
+        "--load",
+        required=True,
+        nargs="+",
+        type=Path,
+        help="One or more ComEd AI or DEMAND usage CSVs. DEMAND files are left out if an AI file is given.",
+    )
     calculate.add_argument("--prices", required=True, type=Path, help="ComEd hourly price CSV path.")
     calculate.add_argument("--output", required=True, type=Path, help="Joined hourly output CSV path.")
     calculate.add_argument("--summary-output", type=Path, help="Optional JSON summary output path.")
-    calculate.add_argument(
-        "--load-format",
-        choices=[load_format.value for load_format in LoadCsvFormat],
-        default=LoadCsvFormat.AUTO.value,
-        help="Customer load CSV format. Auto detects long and daily-wide layouts.",
-    )
-    calculate.add_argument("--load-time-column", default="interval_start")
-    calculate.add_argument("--load-kwh-column", default="kwh")
-    calculate.add_argument("--load-date-column", default="date")
-    calculate.add_argument("--load-account-column")
-    calculate.add_argument(
-        "--blank-kwh-policy",
-        choices=[policy.value for policy in BlankKwhPolicy],
-        default=BlankKwhPolicy.SKIP.value,
-        help="How daily-wide load files should handle blank hourly kWh cells.",
-    )
     calculate.add_argument("--price-time-column", default="interval_start")
     calculate.add_argument(
         "--price-format",
@@ -92,16 +78,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run_calculate(args: argparse.Namespace) -> int:
-    load_schema = LoadCsvSchema(
-        timestamp_column=args.load_time_column,
-        kwh_column=args.load_kwh_column,
-        account_id_column=args.load_account_column,
-    )
-    daily_wide_schema = DailyWideLoadCsvSchema(
-        date_column=args.load_date_column,
-        account_id_column=args.load_account_column,
-        blank_kwh_policy=BlankKwhPolicy(args.blank_kwh_policy),
-    )
     price_schema = PriceCsvSchema(
         timestamp_column=args.price_time_column,
         price_column=args.price_column,
@@ -116,12 +92,7 @@ def _run_calculate(args: argparse.Namespace) -> int:
     )
 
     try:
-        load_rows = read_load_csv_auto_path(
-            args.load,
-            load_format=LoadCsvFormat(args.load_format),
-            long_schema=load_schema,
-            daily_wide_schema=daily_wide_schema,
-        )
+        usage = read_customer_usage((path.name, path.read_bytes()) for path in args.load)
         price_rows = read_price_csv_auto_path(
             args.prices,
             price_format=PriceCsvFormat(args.price_format),
@@ -129,13 +100,19 @@ def _run_calculate(args: argparse.Namespace) -> int:
             date_hour_ending_schema=date_hour_ending_price_schema,
         )
         result = calculate_hourly_costs(
-            load_rows,
+            usage.combined,
             price_rows,
             allow_missing_prices=args.allow_missing_prices,
         )
         write_joined_costs_csv_path(args.output, result.hourly_rows)
 
-        summary_payload = result.summary.to_dict()
+        summary_payload = {
+            "usage": usage.describe(),
+            "summary": result.summary.to_dict(),
+            "meters": summarize_meters(
+                usage.meters, price_rows, allow_missing_prices=args.allow_missing_prices
+            ),
+        }
         if args.summary_output:
             args.summary_output.parent.mkdir(parents=True, exist_ok=True)
             args.summary_output.write_text(

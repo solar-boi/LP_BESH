@@ -9,17 +9,19 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from lp_besh.customer_usage import CustomerUsage, read_customer_usage
 from lp_besh.dashboard_analysis import (
     calculate_scenario,
     combine_hourly_results,
     combine_missing_pairs,
     daily_cost_frame,
     hourly_price_profile,
-    load_customer_dataframes,
     load_price_dataframe,
+    load_rows_to_dataframe,
+    meter_cost_frame,
     monthly_cost_frame,
 )
-from lp_besh.parsers import BlankKwhPolicy
+from lp_besh.parsers import CsvDataError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -35,69 +37,56 @@ def main() -> None:
     )
     st.title("ComEd Hourly Pricing Calculator")
     st.caption(
-        "Upload customer hourly interval data and compare estimated energy cost "
+        "Compare a customer's estimated energy cost "
         "against ComEd day-ahead and settled real-time hourly prices."
     )
 
     _render_sidebar_status()
 
     with st.sidebar:
-        st.header("Customer data")
-        uploaded_files = st.file_uploader(
-            "Upload interval CSVs",
-            type=["csv"],
-            accept_multiple_files=True,
-            help=(
-                "Upload one or more customer interval files. Supports date + 0:00..23:00 "
-                "daily-wide files or interval_start,kwh long files."
-            ),
-        )
-        blank_policy = st.selectbox(
-            "Blank hourly cells",
-            options=[policy.value for policy in BlankKwhPolicy],
-            index=1,
-            help="Use skip for DST/missing-hour blanks. Use zero only when blanks truly mean zero usage.",
-        )
-        st.divider()
         st.caption("On-peak rule: weekdays HE 7-23, excluding NERC holidays.")
 
+    uploaded_files = st.file_uploader(
+        "Upload the customer's ComEd usage files (CSV)",
+        type=["csv"],
+        accept_multiple_files=True,
+        help="The format is detected from each file's contents, so file names don't matter.",
+    )
     if not uploaded_files:
         _render_empty_state()
         return
 
     try:
-        load_df = load_customer_dataframes(
-            uploaded_files,
-            blank_kwh_policy=BlankKwhPolicy(blank_policy),
-        )
-        realtime_prices = load_price_dataframe(REALTIME_PRICE_FILE)
-        day_ahead_prices = load_price_dataframe(DAY_AHEAD_PRICE_FILE)
-    except Exception as exc:
-        LOGGER.exception("Could not load dashboard data")
-        st.error(f"Could not load data: {exc}")
+        usage = read_customer_usage((file.name, file.getvalue()) for file in uploaded_files)
+    except CsvDataError as exc:
+        st.error(str(exc))
         return
 
-    if load_df.empty:
-        st.warning("The uploaded files parsed successfully, but no hourly kWh rows were found.")
-        return
-
+    load_df = load_rows_to_dataframe(usage.combined)
     try:
+        price_frames = {
+            "Day-ahead": load_price_dataframe(DAY_AHEAD_PRICE_FILE),
+            "Real-time": load_price_dataframe(REALTIME_PRICE_FILE),
+        }
         results = [
-            calculate_scenario(label="Day-ahead", load_df=load_df, price_df=day_ahead_prices),
-            calculate_scenario(label="Real-time", load_df=load_df, price_df=realtime_prices),
+            calculate_scenario(label=label, load_df=load_df, price_df=price_df)
+            for label, price_df in price_frames.items()
         ]
+        meter_costs = meter_cost_frame(usage.meters, price_frames)
     except Exception as exc:
         LOGGER.exception("Could not calculate dashboard scenarios")
         st.error(f"Could not calculate scenarios: {exc}")
         return
 
-    _render_load_context(load_df, file_count=len(uploaded_files))
+    _render_upload_notices(usage)
+    _render_load_context(load_df, usage)
     _render_coverage_warnings(results)
     _render_pair_coverage(results)
 
     overview_tab, charts_tab, detail_tab = st.tabs(["Overview", "Charts", "Hourly detail"])
     with overview_tab:
         _render_overview(results)
+        _render_meters(meter_costs)
     with charts_tab:
         _render_charts(results)
     with detail_tab:
@@ -119,25 +108,35 @@ def _render_sidebar_status() -> None:
 
 
 def _render_empty_state() -> None:
-    st.info("Upload one or more customer interval CSVs to calculate aggregated day-ahead and real-time cost scenarios.")
+    st.info("Upload one or more files to see costs. Two ComEd formats are recognised:")
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("Accepted daily-wide format")
-        st.code("date,0:00,1:00,...,23:00\n2024-01-01,10.5,8.25,...,11.1", language="csv")
+        st.subheader("AI interval usage")
+        st.caption("One row per meter per day. If you upload one, DEMAND files are left out.")
+        st.code("METER_NBR,RECORDING_DT,CHANNEL_NBR,KW_INTERVAL_1,...", language="csv")
     with col2:
-        st.subheader("Accepted long format")
-        st.code("interval_start,kwh\n2024-01-01 00:00,10.5", language="csv")
+        st.subheader("DEMAND")
+        st.caption("One row per half hour. You can upload several periods together.")
+        st.code("Type,Meter,Date,Start Time,Demand,Demand Unit,...", language="csv")
 
 
-def _render_load_context(load_df: pd.DataFrame, *, file_count: int) -> None:
+def _render_upload_notices(usage: CustomerUsage) -> None:
+    for file in usage.rejected_files:
+        st.warning(f"Not used: {file.name}. {file.reason}")
+    for notice in usage.notices:
+        st.info(notice)
+
+
+def _render_load_context(load_df: pd.DataFrame, usage: CustomerUsage) -> None:
     first = load_df["interval_start"].min().strftime("%Y-%m-%d %H:%M")
     last = load_df["interval_start"].max().strftime("%Y-%m-%d %H:%M")
     total_kwh = load_df["kwh"].sum()
 
-    st.subheader("Aggregated uploaded load")
+    st.subheader("Uploaded usage")
+    st.caption(f"{usage.format.value.upper()} format: {', '.join(usage.used_files)}")
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Customer files", f"{file_count:,}")
-    col2.metric("Aggregated hourly rows", f"{len(load_df):,}")
+    col1.metric("Meters", f"{len(usage.meters):,}")
+    col2.metric("Hours of usage", f"{len(load_df):,}")
     col3.metric("Uploaded kWh", f"{total_kwh:,.0f}")
     col4.metric("Date range", f"{first} to {last}")
 
@@ -190,10 +189,6 @@ def _render_pair_coverage(results) -> None:
                 "hour_ending",
                 "period",
                 "kwh",
-                "source_files",
-                "source_file_count",
-                "source_row_count",
-                "account_ids",
             ],
         )
     ].sort_values(["interval_start", "scenario"])
@@ -245,6 +240,20 @@ def _render_overview(results) -> None:
             }
         )
         st.dataframe(display, use_container_width=True, hide_index=True)
+
+
+def _render_meters(meter_costs: pd.DataFrame) -> None:
+    st.subheader("Cost by meter")
+    display = pd.DataFrame(
+        {
+            "Meter": meter_costs["meter"],
+            "Scenario": meter_costs["scenario"],
+            "kWh": meter_costs["kwh"].map(lambda value: f"{value:,.0f}"),
+            "Cost": meter_costs["cost"].map(_money),
+            "Effective price": meter_costs["effective_price_per_kwh"].map(_rate),
+        }
+    )
+    st.dataframe(display, use_container_width=True, hide_index=True)
 
 
 def _render_charts(results) -> None:
@@ -354,10 +363,6 @@ def _render_detail(results) -> None:
             "hour_ending",
             "period",
             "kwh",
-            "source_files",
-            "source_file_count",
-            "source_row_count",
-            "account_ids",
             "price",
             "raw_point_count",
             "price_quality",

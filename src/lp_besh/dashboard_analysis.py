@@ -4,20 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from io import StringIO
 from pathlib import Path
-from typing import BinaryIO
 
 import pandas as pd
 
 from lp_besh.models import HourlyLoad
-from lp_besh.parsers import (
-    BlankKwhPolicy,
-    DailyWideLoadCsvSchema,
-    LoadCsvFormat,
-    LoadCsvSchema,
-    read_load_csv_auto,
-)
 
 
 @dataclass(frozen=True)
@@ -35,109 +26,37 @@ class DashboardDataError(ValueError):
     """Raised when dashboard input data cannot be trusted for cost analysis."""
 
 
-def load_customer_dataframe(
-    uploaded_file: BinaryIO,
-    *,
-    blank_kwh_policy: BlankKwhPolicy = BlankKwhPolicy.SKIP,
-    source_file: str | None = None,
-) -> pd.DataFrame:
-    """Parse an uploaded customer interval file into a local hourly DataFrame."""
+def load_rows_to_dataframe(rows: list[HourlyLoad]) -> pd.DataFrame:
+    """Convert hourly usage to a pandas frame keyed by local wall-clock hour."""
 
-    text = uploaded_file.read().decode("utf-8-sig")
-    rows = read_load_csv_auto(
-        StringIO(text),
-        load_format=LoadCsvFormat.AUTO,
-        long_schema=LoadCsvSchema(),
-        daily_wide_schema=DailyWideLoadCsvSchema(blank_kwh_policy=blank_kwh_policy),
-    )
-    if not rows:
-        label = f" {source_file!r}" if source_file else ""
-        raise DashboardDataError(f"Customer file{label} did not contain any hourly kWh rows")
-    return load_rows_to_dataframe(rows, source_file=source_file)
-
-
-def load_customer_dataframes(
-    uploaded_files: list[BinaryIO],
-    *,
-    blank_kwh_policy: BlankKwhPolicy = BlankKwhPolicy.SKIP,
-) -> pd.DataFrame:
-    """Parse multiple customer files and aggregate their load by hour."""
-
-    frames = [
-        load_customer_dataframe(
-            uploaded_file,
-            blank_kwh_policy=blank_kwh_policy,
-            source_file=getattr(uploaded_file, "name", None),
-        )
-        for uploaded_file in uploaded_files
-    ]
-    return aggregate_customer_load_dataframes(frames)
-
-
-def load_rows_to_dataframe(rows: list[HourlyLoad], *, source_file: str | None = None) -> pd.DataFrame:
-    """Convert parsed load rows to a pandas frame keyed by local wall-clock hour."""
-
-    records = [
+    return pd.DataFrame(
         {
-            "interval_start": row.interval_start.replace(tzinfo=None),
-            "kwh": float(row.kwh),
-            "account_id": row.account_id,
-            "load_source_row": row.source_row,
-            "source_file": source_file,
+            "interval_start": pd.to_datetime([row.interval_start.replace(tzinfo=None) for row in rows]),
+            "kwh": [float(row.kwh) for row in rows],
         }
-        for row in rows
-    ]
-    df = pd.DataFrame.from_records(records)
-    if df.empty:
-        return pd.DataFrame(columns=["interval_start", "kwh", "account_id", "load_source_row", "source_file"])
-
-    _normalize_required_datetime(df, "interval_start", context="customer load rows")
-    _normalize_required_number(df, "kwh", context="customer load rows")
-    _require_non_negative(df, "kwh", context="customer load rows")
-    return df.sort_values("interval_start").reset_index(drop=True)
-
-
-def aggregate_customer_load_dataframes(frames: list[pd.DataFrame]) -> pd.DataFrame:
-    """Aggregate parsed customer load frames into one row per interval_start."""
-
-    columns = [
-        "interval_start",
-        "kwh",
-        "source_files",
-        "source_file_count",
-        "source_row_count",
-        "account_ids",
-    ]
-    non_empty = [frame for frame in frames if not frame.empty]
-    if not non_empty:
-        return pd.DataFrame(columns=columns)
-
-    combined = pd.concat(non_empty, ignore_index=True)
-    _require_columns(combined, ["interval_start", "kwh"], context="customer load frames")
-    _normalize_required_datetime(combined, "interval_start", context="customer load frames")
-    _normalize_required_number(combined, "kwh", context="customer load frames")
-    _require_non_negative(combined, "kwh", context="customer load frames")
-    if combined.empty:
-        return pd.DataFrame(columns=columns)
-
-    if "source_file" not in combined.columns:
-        combined["source_file"] = None
-    if "account_id" not in combined.columns:
-        combined["account_id"] = None
-
-    aggregated = (
-        combined.groupby("interval_start", as_index=False)
-        .agg(
-            kwh=("kwh", "sum"),
-            source_files=("source_file", _join_unique_values),
-            source_file_count=("source_file", _count_unique_values),
-            source_row_count=("kwh", "count"),
-            account_ids=("account_id", _join_unique_values),
-        )
-        .sort_values("interval_start")
-        .reset_index(drop=True)
     )
-    return aggregated.loc[:, columns]
+
+
+def meter_cost_frame(
+    meters: dict[str, list[HourlyLoad]], price_frames: dict[str, pd.DataFrame]
+) -> pd.DataFrame:
+    """Usage and cost for each meter under each price scenario."""
+
+    records = []
+    for meter, rows in meters.items():
+        load_df = load_rows_to_dataframe(rows)
+        for label, price_df in price_frames.items():
+            summary = calculate_scenario(label=label, load_df=load_df, price_df=price_df).summary
+            records.append(
+                {
+                    "meter": meter,
+                    "scenario": label,
+                    "kwh": summary["total_kwh"],
+                    "cost": summary["total_cost"],
+                    "effective_price_per_kwh": summary["effective_price_per_kwh"],
+                }
+            )
+    return pd.DataFrame(records)
 
 
 def load_price_dataframe(path: Path) -> pd.DataFrame:
@@ -398,10 +317,6 @@ def _join_unique_values(values: pd.Series) -> str:
     return "|".join(unique)
 
 
-def _count_unique_values(values: pd.Series) -> int:
-    return len({str(value).strip() for value in values.dropna() if str(value).strip()})
-
-
 def _period_hours(peak_summary: pd.DataFrame, period: str) -> int:
     if peak_summary.empty:
         return 0
@@ -468,12 +383,6 @@ def _empty_hourly_result() -> pd.DataFrame:
         columns=[
             "interval_start",
             "kwh",
-            "account_id",
-            "load_source_row",
-            "source_files",
-            "source_file_count",
-            "source_row_count",
-            "account_ids",
             "price",
             "price_cents_per_kwh",
             "price_source",
