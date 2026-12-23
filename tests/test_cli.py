@@ -40,3 +40,28 @@ def test_calculate_fails_on_an_old_format_file(
 
     assert main(["calculate", "--load", str(path), "--prices", "x", "--output", "y"]) == 1
     assert "old.csv" in capsys.readouterr().err
+
+
+def test_load_can_be_repeated_and_missing_prices_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for meter in ("111", "222"):
+        rows = [demand_row(f"G{meter}-1", "2024-01-01", start, 10) for start in ("0:00", "1:00")]
+        (tmp_path / f"{meter}.csv").write_bytes(demand_file(*rows))
+    (tmp_path / "prices.csv").write_text("interval_start,price\n2024-01-01 00:00,0.05\n")
+
+    status = main(
+        [
+            "calculate",
+            "--load", str(tmp_path / "111.csv"),
+            "--load", str(tmp_path / "222.csv"),
+            "--prices", str(tmp_path / "prices.csv"),
+            "--output", str(tmp_path / "out.csv"),
+            "--allow-missing-prices",
+        ]
+    )
+
+    assert status == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["usage"]["files_used"] == ["111.csv", "222.csv"]
+    assert [meter["summary"]["missing_price_hours"] for meter in body["meters"]] == [1, 1]

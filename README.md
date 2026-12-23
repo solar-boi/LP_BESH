@@ -24,12 +24,12 @@ You can upload several files together:
 - **AI with DEMAND:** the AI file is used and the DEMAND files are left out, with a notice naming them. Both can hold the same usage, so adding them would count it twice.
 - **Several files of one format:** different meters are added together. Identical repeated readings count once, and conflicting ones stop with an error.
 - **Any other file:** nothing is calculated until it's removed.
-- **Blank readings:** they add no usage, and a notice says how many hours were incomplete.
+- **Blank readings:** they add no usage, and a notice says how many hours were incomplete. A meter with no readings at all is named.
 - **DEMAND `-101` channels:** they aren't treated as usage. A notice appears if one has non-zero readings.
 
 Half-hourly kW becomes hourly kWh by adding half of each reading. Costs are shown in total and per meter.
 
-On clock-change days the AI file is complete: its spring 1:30 reading is listed under 2:30, and its two extra autumn readings are in intervals 49 and 50. DEMAND files omit up to an hour on those days. Both autumn 1 AM hours use the single stored 1 AM price.
+On clock-change days AI files list every half hour: the spring 1:30 reading sits under 2:30, and the 25-hour autumn day runs in order through intervals 49 and 50. In the files seen so far, that autumn day's 4:30 AM reading is a copy of 5:30 AM. DEMAND files omit up to an hour on those days. Both autumn 1 AM hours use the single stored 1 AM price.
 
 **Never commit real customer files.** This repo is public. `examples/CUSTOMER_SAMPLE_*` is ignored by git.
 

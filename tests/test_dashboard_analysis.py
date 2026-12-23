@@ -107,6 +107,7 @@ class DashboardAnalysisTests(unittest.TestCase):
         self.assertEqual(frame["meter"].tolist(), ["1", "2"])
         self.assertEqual(frame["kwh"].tolist(), [5.0, 15.0])
         self.assertEqual(frame["cost"].tolist(), [0.5, 1.5])
+        self.assertEqual(frame["missing_price_hours"].tolist(), [0, 0])
         self.assertEqual(frame["scenario"].tolist(), ["Day-ahead", "Day-ahead"])
 
     def test_load_price_dataframe_fails_on_duplicate_price_hours(self) -> None:

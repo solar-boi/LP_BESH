@@ -54,6 +54,7 @@ def meter_cost_frame(
                     "kwh": summary["total_kwh"],
                     "cost": summary["total_cost"],
                     "effective_price_per_kwh": summary["effective_price_per_kwh"],
+                    "missing_price_hours": summary["missing_price_hours"],
                 }
             )
     return pd.DataFrame(records)
