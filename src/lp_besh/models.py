@@ -23,8 +23,6 @@ class HourlyLoad:
 
     interval_start: datetime
     kwh: Decimal
-    source_row: int
-    account_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,18 +42,14 @@ class JoinedUsageCost:
     kwh: Decimal
     price_per_kwh: Decimal
     cost: Decimal
-    load_source_row: int
     price_source_row: int
-    account_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "account_id": self.account_id,
             "interval_start": self.interval_start.isoformat(),
             "kwh": str(self.kwh),
             "price_per_kwh": str(self.price_per_kwh),
             "cost": str(self.cost),
-            "load_source_row": self.load_source_row,
             "price_source_row": self.price_source_row,
         }
 

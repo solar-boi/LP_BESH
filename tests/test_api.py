@@ -6,9 +6,18 @@ from fastapi.testclient import TestClient
 
 from lp_besh import api
 from lp_besh.price_store import PriceStoreError
+from usage_files import ai_file, ai_row, demand_file, demand_row
 
 ROOT = Path(__file__).resolve().parents[1]
-LONG_LOAD = "interval_start,kwh\n2024-01-01 00:00,10\n2024-01-01 01:00,20\n"
+LOAD = demand_file(
+    *(
+        demand_row("G111-1", "2024-01-01", start, kw)
+        for start, kw in (("0:00", 10), ("0:30", 10), ("1:00", 20), ("1:30", 20))
+    )
+)
+FIRST_HOUR = demand_file(
+    demand_row("G111-1", "2024-01-01", "0:00", 10), demand_row("G111-1", "2024-01-01", "0:30", 10)
+)
 
 
 @pytest.fixture
@@ -23,10 +32,13 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
         yield test_client
 
 
-def calculate(client: TestClient, load: str | bytes = LONG_LOAD, **form: str):
+def calculate(client: TestClient, *loads: bytes, **form: str):
     return client.post(
         "/v1/calculate",
-        files={"load_file": ("load.csv", load, "text/csv")},
+        files=[
+            ("load_files", (f"load{number}.csv", load, "text/csv"))
+            for number, load in enumerate(loads or (LOAD,), start=1)
+        ],
         data={"price_source": "day_ahead", **form},
     )
 
@@ -59,9 +71,7 @@ def test_calculate_returns_exact_decimal_strings(client: TestClient) -> None:
 
 
 def test_calculate_uses_the_requested_price_source(client: TestClient) -> None:
-    body = calculate(
-        client, "interval_start,kwh\n2024-01-01 00:00,10\n", price_source="realtime"
-    ).json()
+    body = calculate(client, FIRST_HOUR, price_source="realtime").json()
 
     assert body["summary"]["total_cost"] == "0.30"
 
@@ -89,53 +99,51 @@ def test_missing_prices_can_be_allowed(client: TestClient) -> None:
     assert body["summary"]["matched_hours"] == 1
 
 
-@pytest.mark.parametrize(
-    ("policy", "status"), [("skip", 200), ("error", 422), ("zero", 422)]
-)
-def test_daily_wide_blank_cells_follow_the_policy(
-    client: TestClient, policy: str, status: int
-) -> None:
-    # Only 00:00 and 01:00 have prices, so "zero" turns blanks into unpriced hours.
-    hours = ",".join(f"{hour}:00" for hour in range(24))
-    load = f"date,{hours}\n2024-01-01,10,20{',' * 22}\n"
+def test_costs_are_broken_down_by_meter(client: TestClient) -> None:
+    other = FIRST_HOUR.replace(b"G111", b"G222")
+    body = calculate(client, LOAD, other).json()
 
-    response = calculate(client, load, blank_kwh_policy=policy)
+    assert body["usage"] == {
+        "format": "demand",
+        "files_used": ["load1.csv", "load2.csv"],
+        "files_rejected": [],
+        "notices": [],
+    }
+    assert body["summary"]["total_cost"] == "3.00"
+    assert [(meter["meter"], meter["summary"]["total_cost"]) for meter in body["meters"]] == [
+        ("111", "2.50"),
+        ("222", "0.50"),
+    ]
 
-    assert response.status_code == status
-    if policy == "skip":
-        assert response.json()["summary"]["total_cost"] == "2.50"
-    if policy == "zero":
-        assert len(response.json()["detail"]["missing_hours"]) == 22
+
+def test_demand_file_is_rejected_when_an_ai_file_is_uploaded(client: TestClient) -> None:
+    ai = ai_file(ai_row("111", "01/01/2024", [4] * 4 + [" "] * 44))
+    body = calculate(client, LOAD, ai).json()
+
+    assert body["usage"]["format"] == "ai"
+    assert body["usage"]["files_used"] == ["load2.csv"]
+    assert body["usage"]["files_rejected"][0]["name"] == "load1.csv"
+    assert "counted twice" in body["usage"]["files_rejected"][0]["reason"]
+    assert body["summary"]["total_kwh"] == "8"
+
+
+def test_calling_without_a_file_asks_for_one(client: TestClient) -> None:
+    response = client.post("/v1/calculate", data={"price_source": "day_ahead"})
+
+    assert response.status_code == 422
+    assert "Upload" in response.json()["detail"]["message"]
 
 
 @pytest.mark.parametrize(
     "load",
-    [
-        "",
-        "wrong,columns\n1,2\n",
-        "interval_start,kwh\n",
-        "interval_start,kwh\n2024-01-01 00:00,abc\n",
-        "interval_start,kwh\n2024-01-01 00:00\n",
-        "interval_start,kwh\n2024-01-01 00:00,1\n2024-01-01 00:00,2\n",
-        b"interval_start,kwh\n\xff\xfe,1\n",
-        "interval_start,kwh\n2024-01-01 00:00," + "1" * 200_000 + "\n",
-    ],
-    ids=[
-        "empty",
-        "columns",
-        "no-rows",
-        "bad-number",
-        "short-row",
-        "duplicate",
-        "encoding",
-        "huge-field",
-    ],
+    [b"", b"interval_start,kwh\n2024-01-01 00:00,1\n", demand_file()],
+    ids=["empty", "old-format", "no-rows"],
 )
-def test_bad_load_files_are_rejected_with_a_message(client: TestClient, load: str | bytes) -> None:
-    response = calculate(client, load)
+def test_bad_load_files_are_rejected_with_a_message(client: TestClient, load: bytes) -> None:
+    response = calculate(client, LOAD, load)
 
     assert response.status_code == 422
-    assert response.json()["detail"]["message"]
+    assert "load2.csv" in response.json()["detail"]["message"]
 
 
 def test_unknown_price_source_is_rejected(client: TestClient) -> None:
@@ -143,9 +151,9 @@ def test_unknown_price_source_is_rejected(client: TestClient) -> None:
 
 
 def test_oversized_upload_is_rejected(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(api, "MAX_UPLOAD_BYTES", len(LONG_LOAD))
-    assert calculate(client).status_code == 200
-    assert calculate(client, LONG_LOAD + " ").status_code == 413
+    monkeypatch.setattr(api, "MAX_UPLOAD_BYTES", 2 * len(LOAD))
+    assert calculate(client, LOAD, LOAD).status_code == 200
+    assert calculate(client, LOAD, LOAD + b" ").status_code == 413
 
 
 def test_unexpected_errors_do_not_leak_details(
@@ -169,15 +177,19 @@ def test_service_refuses_to_start_without_prices(
         pass
 
 
-@pytest.mark.parametrize(
-    ("source", "cost"), [("day_ahead", "6.0978300000"), ("realtime", "6.7235250395")]
-)
-def test_sample_load_against_the_real_price_files(
-    monkeypatch: pytest.MonkeyPatch, source: str, cost: str
+@pytest.mark.parametrize("source", ["day_ahead", "realtime"])
+def test_both_samples_cost_the_same_against_the_real_price_files(
+    monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
     monkeypatch.setenv("LP_BESH_PRICE_DIR", str(ROOT))
-    load = (ROOT / "examples" / "customer_daily_wide_sample.csv").read_bytes()
+    ai, demand = (
+        (ROOT / "examples" / f"customer_{name}_sample.csv").read_bytes() for name in ("ai", "demand")
+    )
     with TestClient(api.app) as real_client:
-        body = calculate(real_client, load, price_source=source).json()
+        first, second = (
+            calculate(real_client, load, price_source=source).json() for load in (ai, demand)
+        )
 
-    assert body["summary"]["total_cost"] == cost
+    assert first["summary"]["matched_hours"] == 48
+    assert first["summary"] == second["summary"]
+    assert first["meters"] == second["meters"]

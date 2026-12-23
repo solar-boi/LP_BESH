@@ -1,24 +1,19 @@
 from datetime import datetime
-from io import BytesIO
 import unittest
 
 import pandas as pd
 
+from lp_besh.customer_usage import read_customer_usage
 from lp_besh.dashboard_analysis import (
     DashboardDataError,
-    aggregate_customer_load_dataframes,
     calculate_scenario,
     classify_on_peak,
     combine_missing_pairs,
     load_price_dataframe,
-    load_customer_dataframes,
+    load_rows_to_dataframe,
+    meter_cost_frame,
 )
-
-
-class NamedBytesIO(BytesIO):
-    def __init__(self, content: bytes, name: str) -> None:
-        super().__init__(content)
-        self.name = name
+from usage_files import demand_file, demand_row
 
 
 class DashboardAnalysisTests(unittest.TestCase):
@@ -44,8 +39,6 @@ class DashboardAnalysisTests(unittest.TestCase):
             {
                 "interval_start": pd.to_datetime(["2024-01-02 06:00", "2024-01-02 07:00"]),
                 "kwh": [10.0, 20.0],
-                "account_id": [None, None],
-                "load_source_row": [2, 3],
             }
         )
         price_df = pd.DataFrame(
@@ -76,8 +69,6 @@ class DashboardAnalysisTests(unittest.TestCase):
             {
                 "interval_start": pd.to_datetime(["2024-01-02 06:00", "2024-01-02 07:00"]),
                 "kwh": [10.0, 20.0],
-                "account_id": [None, None],
-                "load_source_row": [2, 3],
             }
         )
         price_df = pd.DataFrame(
@@ -98,62 +89,25 @@ class DashboardAnalysisTests(unittest.TestCase):
         self.assertEqual(result.summary["effective_price_per_kwh"], 2.5 / 30.0)
         self.assertTrue(result.missing_pairs.empty)
 
-    def test_aggregates_customer_load_dataframes_by_hour(self) -> None:
-        first = pd.DataFrame(
-            {
-                "interval_start": pd.to_datetime(["2024-01-02 06:00", "2024-01-02 07:00"]),
-                "kwh": [10.0, 20.0],
-                "account_id": ["A", "A"],
-                "load_source_row": [2, 3],
-                "source_file": ["a.csv", "a.csv"],
-            }
-        )
-        second = pd.DataFrame(
-            {
-                "interval_start": pd.to_datetime(["2024-01-02 06:00", "2024-01-02 08:00"]),
-                "kwh": [5.0, 30.0],
-                "account_id": ["B", "B"],
-                "load_source_row": [2, 3],
-                "source_file": ["b.csv", "b.csv"],
-            }
-        )
+    def test_load_rows_become_a_wall_clock_frame(self) -> None:
+        usage = read_customer_usage([("x.csv", demand_file(demand_row("G1-1", "2024-01-02", "6:00", 10)))])
 
-        aggregated = aggregate_customer_load_dataframes([first, second])
+        frame = load_rows_to_dataframe(usage.combined)
 
-        self.assertEqual(len(aggregated), 3)
-        six_am = aggregated.loc[aggregated["interval_start"] == pd.Timestamp("2024-01-02 06:00")].iloc[0]
-        self.assertEqual(six_am["kwh"], 15.0)
-        self.assertEqual(six_am["source_files"], "a.csv|b.csv")
-        self.assertEqual(six_am["source_file_count"], 2)
-        self.assertEqual(six_am["source_row_count"], 2)
-        self.assertEqual(six_am["account_ids"], "A|B")
+        self.assertEqual(frame["interval_start"].tolist(), [pd.Timestamp("2024-01-02 06:00")])
+        self.assertEqual(frame["kwh"].tolist(), [5.0])
 
-    def test_load_customer_dataframes_parses_and_aggregates_multiple_uploads(self) -> None:
-        first = NamedBytesIO(b"interval_start,kwh\n2024-01-02 06:00,10\n", "first.csv")
-        second = NamedBytesIO(b"interval_start,kwh\n2024-01-02 06:00,5\n", "second.csv")
+    def test_meter_cost_frame_breaks_each_scenario_down_by_meter(self) -> None:
+        rows = [demand_row(f"G{meter}-1", "2024-01-02", "6:00", kw) for meter, kw in ((1, 10), (2, 30))]
+        usage = read_customer_usage([("x.csv", demand_file(*rows))])
+        prices = pd.DataFrame({"interval_start": pd.to_datetime(["2024-01-02 06:00"]), "price": [0.1]})
 
-        aggregated = load_customer_dataframes([first, second])
+        frame = meter_cost_frame(usage.meters, {"Day-ahead": prices})
 
-        self.assertEqual(len(aggregated), 1)
-        self.assertEqual(aggregated.iloc[0]["kwh"], 15.0)
-        self.assertEqual(aggregated.iloc[0]["source_files"], "first.csv|second.csv")
-
-    def test_aggregate_customer_load_dataframes_fails_on_invalid_dataframe_values(self) -> None:
-        frame = pd.DataFrame(
-            {
-                "interval_start": ["not-a-date"],
-                "kwh": [10.0],
-            }
-        )
-
-        with self.assertRaisesRegex(DashboardDataError, "invalid interval_start"):
-            aggregate_customer_load_dataframes([frame])
-
-    def test_load_customer_dataframes_fails_on_empty_customer_file(self) -> None:
-        uploaded = NamedBytesIO(b"interval_start,kwh\n", "empty.csv")
-
-        with self.assertRaisesRegex(DashboardDataError, "did not contain any hourly kWh rows"):
-            load_customer_dataframes([uploaded])
+        self.assertEqual(frame["meter"].tolist(), ["1", "2"])
+        self.assertEqual(frame["kwh"].tolist(), [5.0, 15.0])
+        self.assertEqual(frame["cost"].tolist(), [0.5, 1.5])
+        self.assertEqual(frame["scenario"].tolist(), ["Day-ahead", "Day-ahead"])
 
     def test_load_price_dataframe_fails_on_duplicate_price_hours(self) -> None:
         import tempfile

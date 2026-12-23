@@ -12,27 +12,11 @@ from pathlib import Path
 from typing import TextIO
 from zoneinfo import ZoneInfo
 
-from lp_besh.models import HourlyLoad, HourlyPrice, JoinedUsageCost, PriceUnit
+from lp_besh.models import HourlyPrice, JoinedUsageCost, PriceUnit
 
 
 class CsvDataError(ValueError):
     """Raised when a CSV file does not match the configured schema."""
-
-
-class LoadCsvFormat(str, Enum):
-    """Supported customer load CSV layouts."""
-
-    AUTO = "auto"
-    LONG = "long"
-    DAILY_WIDE = "daily_wide"
-
-
-class BlankKwhPolicy(str, Enum):
-    """How to handle blank kWh cells in daily-wide load files."""
-
-    ERROR = "error"
-    SKIP = "skip"
-    ZERO = "zero"
 
 
 class PriceCsvFormat(str, Enum):
@@ -41,30 +25,6 @@ class PriceCsvFormat(str, Enum):
     AUTO = "auto"
     TIMESTAMP = "timestamp"
     DATE_HOUR_ENDING = "date_hour_ending"
-
-
-DAILY_WIDE_HOUR_COLUMNS = tuple(f"{hour}:00" for hour in range(24))
-
-
-@dataclass(frozen=True)
-class LoadCsvSchema:
-    """Column mapping for a customer interval CSV."""
-
-    timestamp_column: str = "interval_start"
-    kwh_column: str = "kwh"
-    account_id_column: str | None = None
-    timezone: str = "America/Chicago"
-
-
-@dataclass(frozen=True)
-class DailyWideLoadCsvSchema:
-    """Column mapping for one-row-per-day CSVs with 24 hourly kWh columns."""
-
-    date_column: str = "date"
-    hour_columns: tuple[str, ...] = DAILY_WIDE_HOUR_COLUMNS
-    account_id_column: str | None = None
-    timezone: str = "America/Chicago"
-    blank_kwh_policy: BlankKwhPolicy = BlankKwhPolicy.SKIP
 
 
 @dataclass(frozen=True)
@@ -89,85 +49,6 @@ class DateHourEndingPriceCsvSchema:
     timezone: str = "America/Chicago"
 
 
-def read_load_csv_auto_path(
-    path: Path,
-    *,
-    load_format: LoadCsvFormat = LoadCsvFormat.AUTO,
-    long_schema: LoadCsvSchema | None = None,
-    daily_wide_schema: DailyWideLoadCsvSchema | None = None,
-) -> list[HourlyLoad]:
-    with path.open("r", encoding="utf-8-sig", newline="") as file:
-        return read_load_csv_auto(
-            file,
-            load_format=load_format,
-            long_schema=long_schema,
-            daily_wide_schema=daily_wide_schema,
-        )
-
-
-def read_load_csv_auto(
-    file: TextIO,
-    *,
-    load_format: LoadCsvFormat = LoadCsvFormat.AUTO,
-    long_schema: LoadCsvSchema | None = None,
-    daily_wide_schema: DailyWideLoadCsvSchema | None = None,
-) -> list[HourlyLoad]:
-    long_schema = long_schema or LoadCsvSchema()
-    daily_wide_schema = daily_wide_schema or DailyWideLoadCsvSchema()
-
-    if load_format == LoadCsvFormat.LONG:
-        return read_load_csv(file, long_schema)
-    if load_format == LoadCsvFormat.DAILY_WIDE:
-        return read_daily_wide_load_csv(file, daily_wide_schema)
-    if load_format != LoadCsvFormat.AUTO:
-        raise CsvDataError(f"Unsupported load format: {load_format}")
-
-    detected_format = detect_load_csv_format(
-        file,
-        long_schema=long_schema,
-        daily_wide_schema=daily_wide_schema,
-    )
-    return read_load_csv_auto(
-        file,
-        load_format=detected_format,
-        long_schema=long_schema,
-        daily_wide_schema=daily_wide_schema,
-    )
-
-
-def detect_load_csv_format(
-    file: TextIO,
-    *,
-    long_schema: LoadCsvSchema | None = None,
-    daily_wide_schema: DailyWideLoadCsvSchema | None = None,
-) -> LoadCsvFormat:
-    long_schema = long_schema or LoadCsvSchema()
-    daily_wide_schema = daily_wide_schema or DailyWideLoadCsvSchema()
-    position = file.tell()
-    try:
-        reader = csv.reader(file)
-        header = next(reader, [])
-    finally:
-        file.seek(position)
-
-    columns = set(header)
-    if {long_schema.timestamp_column, long_schema.kwh_column}.issubset(columns):
-        return LoadCsvFormat.LONG
-    if {daily_wide_schema.date_column, *daily_wide_schema.hour_columns}.issubset(columns):
-        return LoadCsvFormat.DAILY_WIDE
-
-    raise CsvDataError(
-        "Could not detect customer load format. Expected either "
-        f"{long_schema.timestamp_column!r}/{long_schema.kwh_column!r} columns "
-        f"or {daily_wide_schema.date_column!r} plus hourly columns."
-    )
-
-
-def read_load_csv_path(path: Path, schema: LoadCsvSchema | None = None) -> list[HourlyLoad]:
-    with path.open("r", encoding="utf-8-sig", newline="") as file:
-        return read_load_csv(file, schema or LoadCsvSchema())
-
-
 def read_price_csv_path(path: Path, schema: PriceCsvSchema | None = None) -> list[HourlyPrice]:
     with path.open("r", encoding="utf-8-sig", newline="") as file:
         return read_price_csv(file, schema or PriceCsvSchema())
@@ -189,93 +70,6 @@ def read_price_csv_auto_path(
         )
 
 
-def read_load_csv(file: TextIO, schema: LoadCsvSchema | None = None) -> list[HourlyLoad]:
-    schema = schema or LoadCsvSchema()
-    rows = csv.DictReader(file)
-    _require_columns(rows, [schema.timestamp_column, schema.kwh_column])
-    if schema.account_id_column:
-        _require_columns(rows, [schema.account_id_column])
-
-    parsed: list[HourlyLoad] = []
-    for row_number, row in enumerate(rows, start=2):
-        interval_start = _parse_timestamp(
-            _cell(row, schema.timestamp_column, row_number=row_number),
-            timezone=schema.timezone,
-            row_number=row_number,
-            column=schema.timestamp_column,
-        )
-        kwh = _parse_decimal(
-            _cell(row, schema.kwh_column, row_number=row_number),
-            row_number=row_number,
-            column=schema.kwh_column,
-        )
-        if kwh < 0:
-            raise CsvDataError(f"row {row_number}: kWh cannot be negative")
-
-        account_id = _cell(row, schema.account_id_column, row_number=row_number).strip() if schema.account_id_column else None
-        parsed.append(
-            HourlyLoad(
-                interval_start=interval_start,
-                kwh=kwh,
-                account_id=account_id or None,
-                source_row=row_number,
-            )
-        )
-    return parsed
-
-
-def read_daily_wide_load_csv(
-    file: TextIO,
-    schema: DailyWideLoadCsvSchema | None = None,
-) -> list[HourlyLoad]:
-    schema = schema or DailyWideLoadCsvSchema()
-    rows = csv.DictReader(file)
-    _require_columns(rows, [schema.date_column, *schema.hour_columns])
-    if schema.account_id_column:
-        _require_columns(rows, [schema.account_id_column])
-
-    parsed: list[HourlyLoad] = []
-    local_zone = ZoneInfo(schema.timezone)
-    for row_number, row in enumerate(rows, start=2):
-        row_date = _parse_date(
-            _cell(row, schema.date_column, row_number=row_number),
-            row_number=row_number,
-            column=schema.date_column,
-        )
-        account_id = _cell(row, schema.account_id_column, row_number=row_number).strip() if schema.account_id_column else None
-
-        for hour, column in enumerate(schema.hour_columns):
-            raw_kwh = _cell(row, column, row_number=row_number)
-            if not raw_kwh.strip():
-                if schema.blank_kwh_policy == BlankKwhPolicy.SKIP:
-                    continue
-                if schema.blank_kwh_policy == BlankKwhPolicy.ZERO:
-                    raw_kwh = "0"
-                elif schema.blank_kwh_policy != BlankKwhPolicy.ERROR:
-                    raise CsvDataError(f"Unsupported blank kWh policy: {schema.blank_kwh_policy}")
-
-            kwh = _parse_decimal(raw_kwh, row_number=row_number, column=column)
-            if kwh < 0:
-                raise CsvDataError(f"row {row_number}: {column} kWh cannot be negative")
-
-            parsed.append(
-                HourlyLoad(
-                    interval_start=datetime(
-                        row_date.year,
-                        row_date.month,
-                        row_date.day,
-                        hour,
-                        tzinfo=local_zone,
-                    ),
-                    kwh=kwh,
-                    account_id=account_id or None,
-                    source_row=row_number,
-                )
-            )
-
-    return parsed
-
-
 def read_price_csv(file: TextIO, schema: PriceCsvSchema | None = None) -> list[HourlyPrice]:
     schema = schema or PriceCsvSchema()
     rows = csv.DictReader(file)
@@ -295,7 +89,7 @@ def read_price_csv(file: TextIO, schema: PriceCsvSchema | None = None) -> list[H
             row_number=row_number,
             column=schema.timestamp_column,
         )
-        raw_price = _parse_decimal(
+        raw_price = parse_decimal(
             _cell(row, schema.price_column, row_number=row_number),
             row_number=row_number,
             column=schema.price_column,
@@ -385,7 +179,7 @@ def read_date_hour_ending_price_csv(
     parsed: list[HourlyPrice] = []
     local_zone = ZoneInfo(schema.timezone)
     for row_number, row in enumerate(rows, start=2):
-        row_date = _parse_date(
+        row_date = parse_date(
             _cell(row, schema.date_column, row_number=row_number),
             row_number=row_number,
             column=schema.date_column,
@@ -395,7 +189,7 @@ def read_date_hour_ending_price_csv(
             row_number=row_number,
             column=schema.hour_ending_column,
         )
-        raw_price = _parse_decimal(
+        raw_price = parse_decimal(
             _cell(row, schema.price_column, row_number=row_number),
             row_number=row_number,
             column=schema.price_column,
@@ -424,12 +218,10 @@ def write_joined_costs_csv_path(path: Path, rows: Iterable[JoinedUsageCost]) -> 
 
 def write_joined_costs_csv(file: TextIO, rows: Iterable[JoinedUsageCost]) -> None:
     fieldnames = [
-        "account_id",
         "interval_start",
         "kwh",
         "price_per_kwh",
         "cost",
-        "load_source_row",
         "price_source_row",
     ]
     writer = csv.DictWriter(file, fieldnames=fieldnames)
@@ -498,7 +290,7 @@ def _parse_known_timestamp(value: str, *, row_number: int, column: str) -> datet
     raise CsvDataError(f"row {row_number}: cannot parse {column} timestamp {value!r}")
 
 
-def _parse_date(value: str, *, row_number: int, column: str) -> date:
+def parse_date(value: str, *, row_number: int, column: str) -> date:
     text = value.strip()
     if not text:
         raise CsvDataError(f"row {row_number}: {column} is blank")
@@ -549,7 +341,7 @@ def _normalize_timestamp_convention(
     )
 
 
-def _parse_decimal(value: str, *, row_number: int, column: str) -> Decimal:
+def parse_decimal(value: str, *, row_number: int, column: str) -> Decimal:
     text = value.strip().replace("$", "").replace(",", "")
     if not text:
         raise CsvDataError(f"row {row_number}: {column} is blank")

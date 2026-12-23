@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -68,8 +68,6 @@ def calculate_hourly_costs(
                 kwh=load.kwh,
                 price_per_kwh=price.price_per_kwh,
                 cost=load.kwh * price.price_per_kwh,
-                account_id=load.account_id,
-                load_source_row=load.source_row,
                 price_source_row=price.source_row,
             )
         )
@@ -84,6 +82,26 @@ def calculate_hourly_costs(
 
     summary = _build_summary(loads=loads, joined=joined, missing_hours=missing_hours)
     return CalculationResult(hourly_rows=joined, summary=summary, missing_hours=missing_hours)
+
+
+def summarize_meters(
+    meters: Mapping[str, Iterable[HourlyLoad]],
+    price_rows: Iterable[HourlyPrice],
+    *,
+    allow_missing_prices: bool = False,
+) -> list[dict[str, object]]:
+    """Cost each meter on its own, for a breakdown under the combined total."""
+
+    prices = list(price_rows)
+    return [
+        {
+            "meter": meter,
+            "summary": calculate_hourly_costs(
+                loads, prices, allow_missing_prices=allow_missing_prices
+            ).summary.to_dict(),
+        }
+        for meter, loads in meters.items()
+    ]
 
 
 def _index_prices(price_rows: list[HourlyPrice]) -> dict[datetime, HourlyPrice]:
