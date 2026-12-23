@@ -60,6 +60,28 @@ class CalculateHourlyCostsTests(unittest.TestCase):
         with self.assertRaises(DuplicateTimestampError):
             calculate_hourly_costs(loads, prices)
 
+    def test_missing_price_error_lists_every_missing_hour(self) -> None:
+        hours = [datetime(2024, 1, 1, hour, tzinfo=CHICAGO) for hour in range(12)]
+        loads = [
+            HourlyLoad(interval_start=hour, kwh=Decimal("1"), source_row=2) for hour in hours
+        ]
+
+        with self.assertRaises(MissingPriceDataError) as caught:
+            calculate_hourly_costs(loads, [])
+
+        self.assertEqual(caught.exception.missing_hours, hours)
+
+    def test_result_lists_missing_hours_when_they_are_allowed(self) -> None:
+        hours = [datetime(2024, 1, 1, hour, tzinfo=CHICAGO) for hour in range(2)]
+        loads = [
+            HourlyLoad(interval_start=hour, kwh=Decimal("1"), source_row=2) for hour in hours
+        ]
+        prices = [HourlyPrice(interval_start=hours[0], price_per_kwh=Decimal("0.1"), source_row=2)]
+
+        result = calculate_hourly_costs(loads, prices, allow_missing_prices=True)
+
+        self.assertEqual(result.missing_hours, [hours[1]])
+
 
 if __name__ == "__main__":
     unittest.main()

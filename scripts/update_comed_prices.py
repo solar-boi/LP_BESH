@@ -2,7 +2,8 @@
 
 Detects the trailing gap in each CSV independently (day-ahead by calendar date,
 real-time by hour) and fetches only that gap, merging it into the existing file.
-Existing rows are never touched. Run with no arguments for the common case:
+Existing rows are never touched, except that a real-time file ending on an incomplete
+hour has that hour re-fetched and replaced if ComEd now has more points for it. Run with no arguments for the common case:
 
     PYTHONPATH=src python3 scripts/update_comed_prices.py
 """
@@ -70,29 +71,32 @@ def update_day_ahead(path: Path, through: date, *, insecure: bool, dry_run: bool
         )
 
     existing = day_ahead.read_existing_rows(path)
-    last_existing_date = max(existing).date()
-    start_date = last_existing_date + timedelta(days=1)
+    last_existing_hour = max(existing)
+    start = last_existing_hour + timedelta(hours=1)
+    # Feed days are labelled by hour ending, so 23:00 on `through` is in the next feed day.
+    first_feed_date = last_existing_hour.date() + timedelta(days=1)
+    last_feed_date = through + timedelta(days=1)
 
-    if start_date > through:
-        print(f"day-ahead: already up to date through {last_existing_date}")
+    if start.date() > through:
+        print(f"day-ahead: already up to date through {last_existing_hour:%Y-%m-%d %H:%M}")
         return
 
-    day_count = (through - start_date).days + 1
     if dry_run:
-        print(f"day-ahead: missing {day_count:,} day(s), would fetch {start_date} through {through}")
+        print(f"day-ahead: missing from {start:%Y-%m-%d %H:%M}, would fetch through {through}")
         return
 
-    print(f"day-ahead: last existing date {last_existing_date}, fetching {start_date} through {through}")
+    print(f"day-ahead: last existing hour {last_existing_hour:%Y-%m-%d %H:%M}, fetching through {through}")
     context = ssl._create_unverified_context() if insecure else None
     fetched_rows: dict[datetime, dict[str, str]] = {}
     empty_dates: list[date] = []
-    current = start_date
-    while current <= through:
+    current = first_feed_date
+    while current <= last_feed_date:
         points = day_ahead.fetch_day_ahead_prices(current, ssl_context=context)
         if not points:
             empty_dates.append(current)
         for point in points:
-            fetched_rows[point.interval_start] = day_ahead.row_for_price(point)
+            if point.interval_start.date() <= through:
+                fetched_rows[point.interval_start] = day_ahead.row_for_price(point)
         current += timedelta(days=1)
 
     merged, added, _replaced = day_ahead.merge_day_ahead_rows(existing, fetched_rows, replace_existing=False)
@@ -115,7 +119,9 @@ def update_realtime(path: Path, through: date, *, insecure: bool, dry_run: bool)
 
     existing = read_realtime_hourly_csv(path)
     last_existing_hour = max(existing)
-    start = last_existing_hour + timedelta(hours=1)
+    last_row = existing[last_existing_hour]
+    last_hour_incomplete = last_row.price_quality == "observed_partial"
+    start = last_existing_hour if last_hour_incomplete else last_existing_hour + timedelta(hours=1)
     end_exclusive = datetime(through.year, through.month, through.day) + timedelta(days=1)
 
     if start >= end_exclusive:
@@ -137,6 +143,15 @@ def update_realtime(path: Path, through: date, *, insecure: bool, dry_run: bool)
     rows = [row for row in rows if start <= row.interval_start < end_exclusive]
     rows = fill_internal_missing_realtime_hours(rows)
     rows = [row for row in rows if start <= row.interval_start < end_exclusive]
+
+    if last_hour_incomplete:
+        refreshed = next((row for row in rows if row.interval_start == last_existing_hour), None)
+        if refreshed is not None and refreshed.raw_point_count > last_row.raw_point_count:
+            existing[last_existing_hour] = refreshed
+            print(
+                f"real-time: replaced incomplete hour {last_existing_hour:%Y-%m-%d %H:%M} "
+                f"({last_row.raw_point_count} -> {refreshed.raw_point_count} points)"
+            )
 
     merged = merge_realtime_rows(existing, rows)
     write_realtime_hourly_csv(path, merged)

@@ -10,3 +10,4 @@ out/
 .pw-browsers/
 .playwright-cli/
 .claude/
+*.egg-info/

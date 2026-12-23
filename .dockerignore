@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!README.md
+!src
+!comed_day_ahead_hourly_pricing.csv
+!comed_realtime_hourly_pricing.csv
+**/__pycache__
+**/*.egg-info
